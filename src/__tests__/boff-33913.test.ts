@@ -65,13 +65,21 @@ async function sendWithFakeCli(script: string) {
 describe("crush CLI arguments (BOFF-33913)", () => {
   it("uses crush run instead of the removed --non-interactive flag", () => {
     const base = { name: "t", agentType: "crush" };
-    expect(CLI_ARGS_FN(base, "hi")).toEqual(["run", "--quiet", "hi"]);
+    expect(CLI_ARGS_FN(base, "hi")).toEqual(["run", "--quiet", "--", "hi"]);
     expect(
       CLI_ARGS_FN(
         { ...base, model: "openai/gpt-5", permissionMode: "fullAuto" },
         "hi",
       ),
-    ).toEqual(["run", "--quiet", "--model", "openai/gpt-5", "--yolo", "hi"]);
+    ).toEqual([
+      "run",
+      "--quiet",
+      "--model",
+      "openai/gpt-5",
+      "--yolo",
+      "--",
+      "hi",
+    ]);
     expect(CLI_ARGS_FN(base, "hi")).not.toContain("--non-interactive");
   });
 });

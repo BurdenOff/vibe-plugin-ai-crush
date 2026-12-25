@@ -443,6 +443,8 @@ export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
     "--quiet",
     ...(config.model ? ["--model", config.model] : []),
     ...(config.permissionMode === "fullAuto" ? ["--yolo"] : []),
+    // "--" ends the options, so a prompt that starts with "-" stays a prompt.
+    "--",
     prompt,
   ];
 }
