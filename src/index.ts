@@ -7,6 +7,18 @@
 
 import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
+import {
+  cliFailureMessage,
+  cliVersion,
+  hostEnv,
+  installNpmCli,
+  prereqInstallResult,
+  resolveCli,
+  runCliPrompt,
+  type CliErrorHint,
+  type InstallOutcome,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -37,6 +49,8 @@ interface AISessionConfig {
   systemPrompt?: string;
   workingDirectory?: string;
   providerConfig?: Record<string, unknown>;
+  /** Autonomy level chosen in the app (plan, acceptEdits, fullAuto). */
+  permissionMode?: "plan" | "acceptEdits" | "fullAuto";
 }
 
 interface AISession {
@@ -148,15 +162,14 @@ function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+/**
+ * Resolved on every use, not once at load: a CLI installed by
+ * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
+ * agent's PATH) is found without a restart (BOFF-33913).
+ */
+function cliBin(): string {
+  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY = "Crush";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
@@ -266,19 +279,24 @@ class ProviderImpl implements AIAgentProvider {
 
     try {
       const args = CLI_ARGS_FN(session.config, fullPrompt);
-      const proc = Bun.spawn([CLI_BIN, ...args], {
-        stdout: "pipe",
-        stderr: "pipe",
+      const result = await runCliPrompt([cliBin(), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
-        timeout: 300_000,
+        timeoutMs: PROMPT_TIMEOUT_MS,
       });
-      const stdout = await new Response(proc.stdout).text();
-      const stderr = await new Response(proc.stderr).text();
-      const exitCode = await proc.exited;
+      const { stdout, stderr, exitCode } = result;
       const durationMs = Date.now() - startTime;
 
-      if (exitCode !== 0 && !stdout)
-        throw new Error(`${DISPLAY} exited with code ${exitCode}: ${stderr}`);
+      // A non-zero exit is an error even when the CLI printed something:
+      // sign-in and setup failures used to come back as the model's answer.
+      if (exitCode !== 0 || result.timedOut)
+        throw new Error(
+          cliFailureMessage(
+            DISPLAY,
+            result,
+            CLI_ERROR_HINTS,
+            PROMPT_TIMEOUT_MS,
+          ),
+        );
       const content = stdout.trim() || stderr.trim();
       const inputTokens = Math.ceil(fullPrompt.length / 4);
       const outputTokens = Math.ceil(content.length / 4);
@@ -364,7 +382,7 @@ class ProviderImpl implements AIAgentProvider {
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
     try {
-      const proc = Bun.spawnSync([CLI_BIN, "--version"], {
+      const proc = Bun.spawnSync([cliBin(), "--version"], {
         timeout: 5000,
         stdout: "pipe",
         stderr: "ignore",
@@ -401,6 +419,9 @@ class ProviderImpl implements AIAgentProvider {
   getPrereqApiPrefix(): string {
     return API_PREFIX;
   }
+  async getReadiness() {
+    return providerReadiness();
+  }
   getMode(): ProviderMode {
     return "cli";
   }
@@ -411,106 +432,125 @@ class ProviderImpl implements AIAgentProvider {
 
 // ── CLI Args Builder ─────────────────────────────────────────────────────
 
-function CLI_ARGS_FN(_config: AISessionConfig, prompt: string): string[] {
-  return ["--non-interactive", prompt];
+/**
+ * `crush run` is the non-interactive mode of Crush 1.x (the old
+ * `--non-interactive` flag is gone: "Unknown flag: --non-interactive").
+ * Full auto skips permission prompts; dangerous commands stay blocked.
+ */
+export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+  return [
+    "run",
+    "--quiet",
+    ...(config.model ? ["--model", config.model] : []),
+    ...(config.permissionMode === "fullAuto" ? ["--yolo"] : []),
+    prompt,
+  ];
 }
+
+/** Longest a one-shot prompt may run before it is stopped. */
+const PROMPT_TIMEOUT_MS = 300_000;
+
+/** Known failure causes and what the user should do (BOFF-33913). */
+const CLI_ERROR_HINTS: CliErrorHint[] = [
+  {
+    match: /no providers? (are )?configured/i,
+    nextStep:
+      "Run `crush` once in a terminal to choose a provider and sign in, or give the agent an API key such as ANTHROPIC_API_KEY or OPENAI_API_KEY.",
+  },
+  {
+    match: /unauthorized|invalid api key|\b401\b/i,
+    nextStep:
+      "Check the API key of the provider Crush uses (`crush` > Settings), then try again.",
+  },
+];
+
+/** How to install the CLI by hand. */
+const INSTALL_HINT =
+  "bun add -g --trust @charmland/crush   (or: npm install -g @charmland/crush, or: brew install charmbracelet/tap/crush)";
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
 function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
-  }
-  return null;
+  return cliVersion(CLI_COMMAND);
 }
 
 /**
- * Install a global npm CLI, runtime-resiliently. The agent always ships Bun
- * (it IS a Bun process) but NOT npm/node — the production agent image is Alpine
- * + Bun only — so a hard-coded `npm install -g` silently fails there. We try
- * each available global installer in turn and report the last error.
+ * Install/readiness state for the provider picker and `vibe ai list`
+ * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
+ * the next step when a prompt is sent.
  */
-function installGlobalNpmCli(pkgSpec: string): {
-  ok: boolean;
+export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+  installed: boolean;
+  ready: boolean;
+  version?: string;
   message: string;
+  nextStep?: string;
 } {
-  const candidates: string[][] = [
-    ["bun", "install", "-g", pkgSpec],
-    ["npm", "install", "-g", pkgSpec],
-  ];
-  let lastError = "";
-  for (const cmd of candidates) {
-    const exe = cmd[0]!;
-    if (!Bun.which(exe, { PATH: process.env.PATH })) continue;
-    try {
-      const proc = Bun.spawnSync(cmd, {
-        timeout: 180_000,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (proc.exitCode === 0) return { ok: true, message: cmd.join(" ") };
-      lastError =
-        proc.stderr.toString().trim() || `${exe} exited ${proc.exitCode}`;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-    }
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) {
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY} CLI (${CLI_COMMAND}) not found on PATH or in ~/.bun/bin.`,
+      nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
+  }
+  const version = cliVersion(CLI_COMMAND, host);
+  if (!version) {
+    return {
+      installed: true,
+      ready: false,
+      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      nextStep:
+        "The npm package of Crush starts through Node.js: install Node.js 18 or newer, or reinstall with `vibe ai install crush`.",
+    };
   }
   return {
-    ok: false,
-    message:
-      lastError ||
-      `No global installer (bun/npm) found. Run manually: bun install -g ${pkgSpec}`,
+    installed: true,
+    ready: true,
+    version,
+    message: `${DISPLAY} ${version}`,
   };
 }
 
-function createPrereqsRoutes() {
+function installCli(): InstallOutcome {
+  return installNpmCli(CLI_NPM_PACKAGE, { trust: [CLI_NPM_PACKAGE] });
+}
+
+export function createPrereqsRoutes(
+  install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
+  version: () => string | null = getCliVersion,
+) {
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", () => {
-      const version = getCliVersion();
+      const found = version();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: Boolean(found),
+        missing: found
           ? []
           : [
               {
                 name: CLI_COMMAND,
                 kind: CLI_INSTALL_KIND,
                 requiresSudo: false,
-                description: `${DISPLAY} CLI for CLI mode`,
+                description: `${DISPLAY} CLI. By hand: ${INSTALL_HINT}`,
               },
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion())
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-
-      const result = installGlobalNpmCli(CLI_NPM_PACKAGE);
-      if (result.ok)
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [{ name: CLI_COMMAND, message: result.message }],
-      };
+    .post("/install", async () => {
+      if (version())
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = await install();
+      if (outcome.ok && !version()) {
+        return prereqInstallResult(CLI_COMMAND, {
+          ok: false,
+          message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,
+          manual:
+            "add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with `vibe restart`",
+        });
+      }
+      return prereqInstallResult(CLI_COMMAND, outcome);
     });
 }
 
