@@ -94,6 +94,27 @@ describe("crush readiness", () => {
     );
   });
 
+  it("runs the npm package's Node.js script on the agent's Bun without Node.js", async () => {
+    const script =
+      "/home/u/.bun/install/global/node_modules/@charmland/crush/run-crush.js";
+    const calls: string[][] = [];
+    const ready = await providerReadiness({
+      ...host("crush version v1.2.1"),
+      exists: (p) => p === BIN || p === "/usr/bin/bun",
+      realPath: (p) => (p === BIN ? script : p),
+      readHead: (p) => (p === script ? "#!/usr/bin/env node\n" : null),
+      run: (cmd) => {
+        calls.push(cmd);
+        return { exitCode: 0, stdout: "crush version v1.2.1\n", stderr: "" };
+      },
+    });
+    expect(ready).toMatchObject({ installed: true, ready: true });
+    expect(ready.message).toBe(
+      "Crush 1.2.1 (runs on the agent's Bun: Node.js 18 or newer was not found)",
+    );
+    expect(calls).toContainEqual(["/usr/bin/bun", script, "--version"]);
+  });
+
   it("names the install step when the CLI is missing or broken", async () => {
     const missing = await providerReadiness(host(null, false));
     expect(missing.installed).toBe(false);
