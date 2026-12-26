@@ -6,6 +6,7 @@ import {
   CLI_ARGS_FN,
   createPlugin,
   createPrereqsRoutes,
+  crushProviderSource,
   providerReadiness,
 } from "../index.js";
 import type { VendorCliEnv } from "../vendor-cli.js";
@@ -15,7 +16,7 @@ const BIN = "/usr/bin/crush";
 function host(version: string | null, present = true): VendorCliEnv {
   return {
     platform: "linux",
-    env: { PATH: "/usr/bin" },
+    env: { PATH: "/usr/bin", ANTHROPIC_API_KEY: "test-key" },
     home: "/home/u",
     execPath: "/usr/bin/bun",
     exists: (p) => present && p === BIN,
@@ -122,6 +123,72 @@ describe("crush readiness", () => {
     const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
+  });
+});
+
+describe("crush provider readiness", () => {
+  const unset = (
+    env: Record<string, string> = {},
+    files: Record<string, string> = {},
+    platform: NodeJS.Platform = "linux",
+  ): VendorCliEnv => ({
+    ...host("crush version v1.2.1"),
+    platform,
+    env: { PATH: "/usr/bin", ...env },
+    readText: (p) => files[p] ?? null,
+  });
+
+  it("is not ready without a model provider, and says how to set one up", async () => {
+    const r = await providerReadiness(unset());
+    expect(r).toMatchObject({ installed: true, ready: false });
+    expect(r.message).toBe(
+      "Crush 1.2.1 is installed but has no model provider set up.",
+    );
+    expect(r.nextStep).toContain("ANTHROPIC_API_KEY");
+  });
+
+  it("finds providers in the environment and in Crush's global files", () => {
+    expect(crushProviderSource(unset())).toBeNull();
+    expect(crushProviderSource(unset({ GITHUB_TOKEN: "t" }))).toBeNull();
+    expect(crushProviderSource(unset({ OPENROUTER_API_KEY: "k" }))).toBe(
+      "OPENROUTER_API_KEY",
+    );
+    const data = "/home/u/.local/share/crush/crush.json";
+    expect(
+      crushProviderSource(
+        unset({}, { [data]: '{"providers":{"anthropic":{"api_key":"x"}}}' }),
+      ),
+    ).toBe(data);
+    expect(
+      crushProviderSource(unset({}, { [data]: '{"providers":{}}' })),
+    ).toBeNull();
+    expect(crushProviderSource(unset({}, { [data]: "{bad" }))).toBeNull();
+    expect(
+      crushProviderSource(
+        unset(
+          { XDG_CONFIG_HOME: "/cfg" },
+          { "/cfg/crush/crush.json": '{"providers":{"ollama":{}}}' },
+        ),
+      ),
+    ).toBe("/cfg/crush/crush.json");
+    expect(
+      crushProviderSource(
+        unset(
+          { CRUSH_GLOBAL_DATA: "/d" },
+          { "/d/crush.json": '{"providers":{"hyper":{}}}' },
+        ),
+      ),
+    ).toBe("/d/crush.json");
+    const win = join("C:/Users/u/AppData/Local", "crush", "crush.json");
+    expect(
+      crushProviderSource(
+        unset(
+          { LOCALAPPDATA: "C:/Users/u/AppData/Local" },
+          { [win]: '{"providers":{"openai":{}}}' },
+          "win32",
+        ),
+      ),
+    ).toBe(win);
   });
 });
 
