@@ -6,6 +6,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Elysia } from "elysia";
 import {
   cliFailureMessage,
@@ -453,12 +454,14 @@ export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
 /** Longest a one-shot prompt may run before it is stopped. */
 const PROMPT_TIMEOUT_MS = 300_000;
 
+const PROVIDER_STEP =
+  "Run `crush` once in a terminal to choose a provider and sign in, or give the agent an API key such as ANTHROPIC_API_KEY or OPENAI_API_KEY.";
+
 /** Known failure causes and what the user should do (BOFF-33913). */
 const CLI_ERROR_HINTS: CliErrorHint[] = [
   {
     match: /no providers? (are )?configured/i,
-    nextStep:
-      "Run `crush` once in a terminal to choose a provider and sign in, or give the agent an API key such as ANTHROPIC_API_KEY or OPENAI_API_KEY.",
+    nextStep: PROVIDER_STEP,
   },
   {
     match: /unauthorized|invalid api key|\b401\b/i,
@@ -483,9 +486,114 @@ async function getCliVersion(): Promise<string | null> {
 }
 
 /**
+ * Provider keys Crush picks up from the environment on its own (its built-in
+ * provider catalog), plus the cloud credentials of its Vertex AI and Bedrock
+ * providers. GitHub tokens are left out: they are common for other reasons
+ * and do not configure a model provider by themselves.
+ */
+const CRUSH_CREDENTIAL_ENV = [
+  "AIHUBMIX_API_KEY",
+  "ALIBABA_SINGAPORE_API_KEY",
+  "ALIBABA_US_API_KEY",
+  "AMD_TOKENLAB_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ATLASCLOUD_API_KEY",
+  "AVIAN_API_KEY",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_PROFILE",
+  "AZURE_OPENAI_API_KEY",
+  "BASETEN_API_KEY",
+  "CEREBRAS_API_KEY",
+  "CHUTES_API_KEY",
+  "CORALBRICKS_API_KEY",
+  "CORTECS_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "FIREWORKS_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GROQ_API_KEY",
+  "HF_TOKEN",
+  "HYPER_API_KEY",
+  "IONET_API_KEY",
+  "KIMI_CODING_API_KEY",
+  "MINIMAX_API_KEY",
+  "MISTRAL_API_KEY",
+  "MOONSHOT_API_KEY",
+  "NEBIUS_API_KEY",
+  "NEURALWATT_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENCODE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "PARETO_API_KEY",
+  "QINIUCLOUD_API_KEY",
+  "SYNTHETIC_API_KEY",
+  "VENICE_API_KEY",
+  "VERCEL_API_KEY",
+  "VERTEXAI_PROJECT",
+  "XAI_API_KEY",
+  "XIAOMI_MIMO_API_KEY",
+  "ZAI_API_KEY",
+  "ZHIPU_API_KEY",
+];
+
+function configuresProvider(text: string | null): boolean {
+  if (!text) return false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object") return false;
+    const providers = (parsed as { providers?: unknown }).providers;
+    return (
+      Boolean(providers) &&
+      typeof providers === "object" &&
+      Object.keys(providers as object).length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Crush's global config and data files, where its provider setup lives. */
+function crushConfigFiles(host: VendorCliEnv): string[] {
+  const env = host.env;
+  const dirs: string[] = [];
+  for (const dir of [env.CRUSH_GLOBAL_CONFIG, env.CRUSH_GLOBAL_DATA]) {
+    if (dir?.trim()) dirs.push(dir.trim());
+  }
+  dirs.push(
+    join(env.XDG_CONFIG_HOME?.trim() || join(host.home, ".config"), "crush"),
+    join(
+      env.XDG_DATA_HOME?.trim() || join(host.home, ".local", "share"),
+      "crush",
+    ),
+  );
+  if (host.platform === "win32" && env.LOCALAPPDATA?.trim()) {
+    dirs.push(join(env.LOCALAPPDATA.trim(), "crush"));
+  }
+  return dirs.map((dir) => join(dir, "crush.json"));
+}
+
+/**
+ * Where Crush would find a model provider, or null when it has none and every
+ * prompt would stop with "No providers configured". Crush configures
+ * providers from known API key variables and from the `providers` section of
+ * its global config and data files (the interactive setup writes there). A
+ * project's own crush.json is not checked: readiness has no project folder.
+ */
+export function crushProviderSource(host: VendorCliEnv): string | null {
+  for (const key of CRUSH_CREDENTIAL_ENV) {
+    if (host.env[key]?.trim()) return key;
+  }
+  const read = host.readText ?? (() => null);
+  for (const file of crushConfigFiles(host)) {
+    if (configuresProvider(read(file))) return file;
+  }
+  return null;
+}
+
+/**
  * Install/readiness state for the provider picker and `vibe ai list`
- * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
- * the next step when a prompt is sent.
+ * (BOFF-33913): installed, runnable, and with a model provider set up.
  */
 export async function providerReadiness(
   host: VendorCliEnv = hostEnv(),
@@ -519,6 +627,15 @@ export async function providerReadiness(
       message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed${launch.viaBun ? " (also on the agent's Bun)" : ""}.`,
       nextStep:
         "Reinstall it with `vibe ai install crush`. If it still fails, install Node.js 18 or newer (the npm package of Crush starts through Node.js) and press Check again.",
+    };
+  }
+  if (!crushProviderSource(host)) {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message: `${DISPLAY} ${shortVersion(version)} is installed but has no model provider set up.`,
+      nextStep: PROVIDER_STEP,
     };
   }
   return {
