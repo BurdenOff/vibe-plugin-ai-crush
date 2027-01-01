@@ -289,9 +289,10 @@ class ProviderImpl implements AIAgentProvider {
     this.logIngester?.append({ sessionId, type: "input", content: prompt });
 
     try {
-      const args = CLI_ARGS_FN(session.config, fullPrompt);
+      const args = CLI_ARGS_FN(session.config);
       const result = await runCliPrompt([...(await cliCommand()), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
+        stdin: fullPrompt,
         timeoutMs: PROMPT_TIMEOUT_MS,
       });
       const { stdout, stderr, exitCode } = result;
@@ -438,16 +439,16 @@ class ProviderImpl implements AIAgentProvider {
  * `crush run` is the non-interactive mode of Crush 1.x (the old
  * `--non-interactive` flag is gone: "Unknown flag: --non-interactive").
  * Full auto skips permission prompts; dangerous commands stay blocked.
+ * With no prompt argument `crush run` reads the prompt from stdin.
+ * The prompt goes on stdin (see runCliPrompt), never on the command line,
+ * where every local user could read it in the process list (BOFF-36880).
  */
-export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+export function CLI_ARGS_FN(config: AISessionConfig): string[] {
   return [
     "run",
     "--quiet",
     ...(config.model ? ["--model", config.model] : []),
     ...(config.permissionMode === "fullAuto" ? ["--yolo"] : []),
-    // "--" ends the options, so a prompt that starts with "-" stays a prompt.
-    "--",
-    prompt,
   ];
 }
 
